@@ -31,7 +31,7 @@ export default function RootLayout({
 }>) {
   return (
     <html lang="en" className="dark">
-      <body className="font-sans antialiased bg-[#0a0a1a]">
+      <body className="font-sans antialiased bg-[#0a0a1a]" suppressHydrationWarning>
         {children}
       </body>
     </html>
