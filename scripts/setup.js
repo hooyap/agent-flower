@@ -85,7 +85,8 @@ process.stdin.on('end', () => {
   } catch { process.exit(0); }
   if (!allFiles.length) process.exit(0);
 
-  const matches = [];
+  const specifics = [];
+  const wildcards = [];
   for (const file of allFiles) {
     let d;
     try { d = JSON.parse(fs.readFileSync(path.join(DIR, file), 'utf8')); } catch { continue; }
@@ -96,17 +97,26 @@ process.stdin.on('end', () => {
       continue;
     }
 
+    if (d.workspace === '*') {
+      wildcards.push({ d });
+      continue;
+    }
+
     const ws = normPath(d.workspace);
     if (resolvedCwd === ws || resolvedCwd.startsWith(ws + path.sep)) {
-      matches.push({ d, file, wsLen: ws.length });
+      specifics.push({ d, wsLen: ws.length });
     }
   }
 
-  if (!matches.length) process.exit(0);
+  const targets = [];
+  if (specifics.length) {
+    specifics.sort((a, b) => b.wsLen - a.wsLen);
+    const bestLen = specifics[0].wsLen;
+    targets.push(...specifics.filter(m => m.wsLen === bestLen));
+  }
+  targets.push(...wildcards);
 
-  matches.sort((a, b) => b.wsLen - a.wsLen);
-  const bestLen = matches[0].wsLen;
-  const targets = matches.filter(m => m.wsLen === bestLen);
+  if (!targets.length) process.exit(0);
 
   let pending = targets.length;
   for (const { d } of targets) {

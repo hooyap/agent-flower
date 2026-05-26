@@ -266,27 +266,37 @@ function readNewLines(sessionId: string) {
 
 // ─── Session scanner ────────────────────────────────────────────────────────
 
-function scanForActiveSessions(workspace: string) {
+function scanForActiveSessions(workspace: string, globalMode: boolean) {
   if (!fs.existsSync(CLAUDE_DIR)) return
 
-  let resolved = workspace
-  try { resolved = fs.realpathSync(resolved) } catch {}
-  const encoded = resolved.replace(/[^a-zA-Z0-9]/g, '-')
-
   const dirsToScan: string[] = []
-  const projectDir = path.join(CLAUDE_DIR, encoded)
-  if (fs.existsSync(projectDir)) dirsToScan.push(projectDir)
 
-  try {
-    for (const dir of fs.readdirSync(CLAUDE_DIR, { withFileTypes: true })) {
-      if (!dir.isDirectory()) continue
-      const fullPath = path.join(CLAUDE_DIR, dir.name)
-      if (fullPath === projectDir) continue
-      if (dir.name.startsWith(encoded + '-')) {
-        dirsToScan.push(fullPath)
+  if (globalMode) {
+    try {
+      for (const dir of fs.readdirSync(CLAUDE_DIR, { withFileTypes: true })) {
+        if (!dir.isDirectory()) continue
+        dirsToScan.push(path.join(CLAUDE_DIR, dir.name))
       }
-    }
-  } catch {}
+    } catch {}
+  } else {
+    let resolved = workspace
+    try { resolved = fs.realpathSync(resolved) } catch {}
+    const encoded = resolved.replace(/[^a-zA-Z0-9]/g, '-')
+
+    const projectDir = path.join(CLAUDE_DIR, encoded)
+    if (fs.existsSync(projectDir)) dirsToScan.push(projectDir)
+
+    try {
+      for (const dir of fs.readdirSync(CLAUDE_DIR, { withFileTypes: true })) {
+        if (!dir.isDirectory()) continue
+        const fullPath = path.join(CLAUDE_DIR, dir.name)
+        if (fullPath === projectDir) continue
+        if (dir.name.startsWith(encoded + '-')) {
+          dirsToScan.push(fullPath)
+        }
+      }
+    } catch {}
+  }
 
   for (const dirPath of dirsToScan) {
     try {
@@ -331,11 +341,14 @@ function hashWorkspace(workspace: string): string {
 
 let discoveryFilePath: string | null = null
 
-function writeDiscoveryFile(port: number, workspace: string) {
+function writeDiscoveryFile(port: number, workspace: string, globalMode: boolean) {
   if (!fs.existsSync(DISCOVERY_DIR)) fs.mkdirSync(DISCOVERY_DIR, { recursive: true })
-  const hash = hashWorkspace(workspace)
+  const workspaceField = globalMode ? '*' : normalizePath(workspace)
+  const hash = globalMode
+    ? crypto.createHash('sha256').update(`*${process.pid}`).digest('hex').slice(0, WORKSPACE_HASH_LENGTH)
+    : hashWorkspace(workspace)
   discoveryFilePath = path.join(DISCOVERY_DIR, `${hash}-${process.pid}.json`)
-  fs.writeFileSync(discoveryFilePath, JSON.stringify({ port, pid: process.pid, workspace: normalizePath(workspace) }, null, 2) + '\n')
+  fs.writeFileSync(discoveryFilePath, JSON.stringify({ port, pid: process.pid, workspace: workspaceField }, null, 2) + '\n')
 }
 
 function removeDiscoveryFile() {
@@ -363,6 +376,10 @@ export interface RelayOptions {
    *  Mirrors the extension's `agentVisualizer.runtime` setting so users of the
    *  dev relay and `npx agent-flow-app` have a way to opt out of one runtime. */
   runtime?: RelayRuntimeMode
+  /** Global mode: ignore workspace filter and pick up every Claude/Codex session
+   *  on this machine. Discovery is registered with workspace='*' so hook.js
+   *  forwards all events to this relay regardless of cwd. */
+  global?: boolean
 }
 
 function resolveRuntimeMode(explicit?: RelayRuntimeMode): RelayRuntimeMode {
@@ -383,7 +400,8 @@ export async function createRelay(options: RelayOptions): Promise<Relay> {
   const mode = resolveRuntimeMode(options.runtime)
   const wantClaude = mode === 'claude' || mode === 'auto'
   const wantCodex = mode === 'codex' || mode === 'auto'
-  log(`[relay] Runtime mode: ${mode} (watching: ${[wantClaude && 'claude', wantCodex && 'codex'].filter(Boolean).join(', ')})`)
+  const globalMode = options.global === true || process.env.AGENT_FLOW_GLOBAL === '1'
+  log(`[relay] Runtime mode: ${mode} (watching: ${[wantClaude && 'claude', wantCodex && 'codex'].filter(Boolean).join(', ')})${globalMode ? ' [GLOBAL]' : ''}`)
 
   let hookServer: HookServer | null = null
   let scanInterval: NodeJS.Timeout | null = null
@@ -400,20 +418,30 @@ export async function createRelay(options: RelayOptions): Promise<Relay> {
       broadcast(JSON.stringify({ type: 'agent-event', event }))
     })
 
-    writeDiscoveryFile(hookPort, workspace)
+    writeDiscoveryFile(hookPort, workspace, globalMode)
 
-    scanForActiveSessions(workspace)
-    scanInterval = setInterval(() => scanForActiveSessions(workspace), SCAN_INTERVAL_MS)
+    scanForActiveSessions(workspace, globalMode)
+    scanInterval = setInterval(() => scanForActiveSessions(workspace, globalMode), SCAN_INTERVAL_MS)
 
-    const resolved = (() => { try { return fs.realpathSync(workspace) } catch { return workspace } })()
-    const encoded = resolved.replace(/[^a-zA-Z0-9]/g, '-')
-    const projectDir = path.join(CLAUDE_DIR, encoded)
-    if (fs.existsSync(projectDir)) {
-      try {
-        projectDirWatcher = fs.watch(projectDir, (_eventType, filename) => {
-          if (filename?.endsWith('.jsonl')) scanForActiveSessions(workspace)
-        })
-      } catch {}
+    if (globalMode) {
+      if (fs.existsSync(CLAUDE_DIR)) {
+        try {
+          projectDirWatcher = fs.watch(CLAUDE_DIR, (_eventType, filename) => {
+            if (filename) scanForActiveSessions(workspace, globalMode)
+          })
+        } catch {}
+      }
+    } else {
+      const resolved = (() => { try { return fs.realpathSync(workspace) } catch { return workspace } })()
+      const encoded = resolved.replace(/[^a-zA-Z0-9]/g, '-')
+      const projectDir = path.join(CLAUDE_DIR, encoded)
+      if (fs.existsSync(projectDir)) {
+        try {
+          projectDirWatcher = fs.watch(projectDir, (_eventType, filename) => {
+            if (filename?.endsWith('.jsonl')) scanForActiveSessions(workspace, globalMode)
+          })
+        } catch {}
+      }
     }
   }
 
@@ -425,7 +453,7 @@ export async function createRelay(options: RelayOptions): Promise<Relay> {
   // wiring both would double-broadcast session-started to SSE clients.
   let codexWatcher: CodexSessionWatcher | null = null
   if (wantCodex) {
-    codexWatcher = new CodexSessionWatcher(workspace)
+    codexWatcher = new CodexSessionWatcher(globalMode ? null : workspace)
     codexWatcher.onEvent((event) => broadcastEvent(event))
     codexWatcher.onSessionLifecycle((lifecycle) => {
       broadcastSessionLifecycle(lifecycle.type, lifecycle.sessionId, lifecycle.label)
