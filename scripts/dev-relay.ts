@@ -25,7 +25,7 @@ async function main() {
       res.setHeader('Access-Control-Allow-Origin', origin)
       res.setHeader('Vary', 'Origin')
     }
-    res.setHeader('Access-Control-Allow-Methods', 'GET, OPTIONS')
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS')
     res.setHeader('Access-Control-Allow-Headers', 'Content-Type')
 
     if (req.method === 'OPTIONS') {
@@ -36,6 +36,37 @@ async function main() {
 
     if (req.url === '/events') {
       return relay.handleSSE(req, res)
+    }
+
+    if (req.url === '/permission-response' && req.method === 'POST') {
+      let body = ''
+      req.on('data', (chunk: Buffer) => {
+        body += chunk.toString()
+        if (body.length > 4096) { req.destroy(); }
+      })
+      req.on('end', () => {
+        try {
+          const parsed = JSON.parse(body) as {
+            requestId?: string
+            decision?: { permissionDecision?: 'allow' | 'deny' | 'ask'; permissionDecisionReason?: string } | null
+          }
+          if (!parsed.requestId) {
+            res.writeHead(400, { 'Content-Type': 'application/json' })
+            res.end(JSON.stringify({ error: 'missing requestId' }))
+            return
+          }
+          const decision = parsed.decision && parsed.decision.permissionDecision
+            ? { permissionDecision: parsed.decision.permissionDecision, permissionDecisionReason: parsed.decision.permissionDecisionReason }
+            : null
+          const ok = relay.resolvePermission(parsed.requestId, decision)
+          res.writeHead(ok ? 200 : 404, { 'Content-Type': 'application/json' })
+          res.end(JSON.stringify({ ok }))
+        } catch {
+          res.writeHead(400, { 'Content-Type': 'application/json' })
+          res.end(JSON.stringify({ error: 'invalid json' }))
+        }
+      })
+      return
     }
 
     res.writeHead(200, { 'Content-Type': 'text/plain' })

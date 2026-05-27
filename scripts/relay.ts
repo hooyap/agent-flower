@@ -8,7 +8,7 @@ import * as fs from 'fs'
 import * as path from 'path'
 import * as os from 'os'
 
-import { HookServer } from '../extension/src/hook-server'
+import { HookServer, PermissionDecision, PermissionDecisionRequest } from '../extension/src/hook-server'
 import { AgentEvent, SessionInfo, WatchedSession } from '../extension/src/protocol'
 import { TranscriptParser } from '../extension/src/transcript-parser'
 import { readNewFileLines } from '../extension/src/fs-utils'
@@ -60,6 +60,11 @@ function log(...args: unknown[]) {
 // ─── SSE client management ──────────────────────────────────────────────────
 
 const sseClients = new Set<http.ServerResponse>()
+
+/** PreToolUse hook responses parked here while we wait for a web-side decision.
+ *  Keys are request IDs minted by HookServer; values are the resolve callback
+ *  that ends the held hook response with either a decision or null (fall-through). */
+const pendingDecisions = new Map<string, (decision: PermissionDecision | null) => void>()
 
 function sendSSE(res: http.ServerResponse, data: unknown) {
   try { res.write(`data: ${JSON.stringify(data)}\n\n`) } catch {
@@ -362,6 +367,10 @@ function removeDiscoveryFile() {
 export interface Relay {
   /** Handle an incoming SSE connection */
   handleSSE: (req: http.IncomingMessage, res: http.ServerResponse) => void
+  /** Resolve a parked PreToolUse decision request from the web client.
+   *  Returns true if the request was found and resolved, false if it was
+   *  already settled (timed out or aborted) or never existed. */
+  resolvePermission: (requestId: string, decision: PermissionDecision | null) => boolean
   /** Clean up all resources */
   dispose: () => void
 }
@@ -416,6 +425,21 @@ export async function createRelay(options: RelayOptions): Promise<Relay> {
 
     hookServer.onEvent((event: AgentEvent) => {
       broadcast(JSON.stringify({ type: 'agent-event', event }))
+    })
+
+    hookServer.onDecisionRequest((req: PermissionDecisionRequest) => {
+      pendingDecisions.set(req.requestId, req.resolve)
+      broadcast(JSON.stringify({
+        type: 'permission-request',
+        request: {
+          requestId: req.requestId,
+          sessionId: req.sessionId,
+          toolName: req.toolName,
+          toolInput: req.toolInput,
+          cwd: req.cwd,
+          time: Date.now(),
+        },
+      }))
     })
 
     writeDiscoveryFile(hookPort, workspace, globalMode)
@@ -537,11 +561,24 @@ export async function createRelay(options: RelayOptions): Promise<Relay> {
       }
     },
 
+    resolvePermission(requestId: string, decision: PermissionDecision | null): boolean {
+      const resolve = pendingDecisions.get(requestId)
+      if (!resolve) return false
+      pendingDecisions.delete(requestId)
+      try { resolve(decision) } catch { /* response may have been aborted */ }
+      return true
+    },
+
     dispose() {
       // Defense in depth — server.ts already guards cleanup(), but direct
       // callers or hot-reload could call this twice.
       if (relayDisposed) return
       relayDisposed = true
+      // Drain any held PreToolUse responses so Claude Code falls through cleanly.
+      for (const [id, resolve] of pendingDecisions) {
+        try { resolve(null) } catch {}
+        pendingDecisions.delete(id)
+      }
       const models = [...observedModels].sort().join(',').slice(0, 128)
       const runtimes = [wantClaude && 'claude', wantCodex && 'codex'].filter(Boolean).join(',')
       telemetry?.emit({

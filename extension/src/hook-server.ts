@@ -1,4 +1,5 @@
 import * as http from 'http'
+import * as crypto from 'crypto'
 import * as vscode from 'vscode'
 import { AgentEvent, emitSubagentSpawn } from './protocol'
 import {
@@ -46,6 +47,33 @@ interface HookPayload {
   [key: string]: unknown
 }
 
+/** Request to the relay for a permission decision. Listeners must resolve
+ *  exactly once. Resolving with `null` means "no decision, let Claude Code
+ *  use its default flow" (empty stdout, exit 0). Resolving with a JSON object
+ *  writes that object to stdout as the hook's decision payload. */
+export interface PermissionDecisionRequest {
+  requestId: string
+  sessionId: string
+  toolName: string
+  toolInput: Record<string, unknown> | undefined
+  cwd: string | undefined
+  resolve: (decision: PermissionDecision | null) => void
+}
+
+export interface PermissionDecision {
+  /** 'allow' = let the tool run silently, bypassing the default permission prompt.
+   *  'deny'  = block the tool call.
+   *  'ask'   = explicitly fall back to Claude Code's normal permission UI. */
+  permissionDecision: 'allow' | 'deny' | 'ask'
+  permissionDecisionReason?: string
+}
+
+/** Maximum time HookServer holds a PreToolUse response while waiting for a
+ *  decision from the relay/web. Must be < the hook entry timeout configured
+ *  in ~/.claude/settings.json (HOOK_TIMEOUT_S in setup.js) minus a safety
+ *  margin, so we always end the response before Claude Code kills us. */
+const PERMISSION_DECISION_TIMEOUT_MS = 25000
+
 export class HookServer implements vscode.Disposable {
   private server: http.Server | null = null
   private port: number
@@ -56,8 +84,13 @@ export class HookServer implements vscode.Disposable {
   }>()
 
   private readonly _onEvent = new vscode.EventEmitter<AgentEvent>()
+  private readonly _onDecisionRequest = new vscode.EventEmitter<PermissionDecisionRequest>()
 
   readonly onEvent = this._onEvent.event
+  /** Fires when a PreToolUse hook arrives. Listener (the relay) must call
+   *  `request.resolve(decision | null)` exactly once, or the response will
+   *  time out and Claude Code falls through to its default permission UI. */
+  readonly onDecisionRequest = this._onDecisionRequest.event
 
   constructor(port?: number) {
     this.port = port ?? 0
@@ -79,21 +112,42 @@ export class HookServer implements vscode.Disposable {
             }
           })
           req.on('end', () => {
-            if (!oversized) {
-              try {
-                const parsed: unknown = JSON.parse(body)
-                if (!parsed || typeof parsed !== 'object' || !('session_id' in parsed) || !('hook_event_name' in parsed)
-                    || typeof (parsed as HookPayload).session_id !== 'string'
-                    || typeof (parsed as HookPayload).hook_event_name !== 'string') {
-                  log.warn('Invalid hook payload: missing session_id or hook_event_name')
-                } else {
-                  this.handleHook(parsed as HookPayload)
-                }
-              } catch (e) {
-                log.error('Failed to parse payload:', e)
-              }
+            if (oversized) {
+              res.writeHead(200)
+              res.end()
+              return
             }
-            // Always return 200 with empty body — we're observing, not blocking.
+            let parsed: HookPayload | null = null
+            try {
+              const raw: unknown = JSON.parse(body)
+              if (!raw || typeof raw !== 'object' || !('session_id' in raw) || !('hook_event_name' in raw)
+                  || typeof (raw as HookPayload).session_id !== 'string'
+                  || typeof (raw as HookPayload).hook_event_name !== 'string') {
+                log.warn('Invalid hook payload: missing session_id or hook_event_name')
+              } else {
+                parsed = raw as HookPayload
+              }
+            } catch (e) {
+              log.error('Failed to parse payload:', e)
+            }
+
+            if (!parsed) {
+              res.writeHead(200)
+              res.end()
+              return
+            }
+
+            // PreToolUse with a wait-decision request: keep the response open,
+            // ask the relay for a decision, write it back to Claude Code.
+            const wantDecision = req.headers['x-hook-wait-decision'] === '1'
+            if (parsed.hook_event_name === 'PreToolUse' && wantDecision) {
+              this.handleHook(parsed)
+              this.requestPermissionDecision(parsed, res)
+              return
+            }
+
+            this.handleHook(parsed)
+            // Default: observe-only, fire-and-forget.
             // Empty body = "success, no output" per Claude Code docs.
             // Returning JSON (even '{}') triggers schema parsing which can cause issues.
             res.writeHead(200)
@@ -288,6 +342,60 @@ export class HookServer implements vscode.Disposable {
     }, payload.session_id)
   }
 
+  /** Hold the PreToolUse response open while we ask the relay for a decision.
+   *  Always ends `res` exactly once — either with the decision JSON or with
+   *  an empty 200 (fall-through to Claude Code's default permission flow). */
+  private requestPermissionDecision(payload: HookPayload, res: http.ServerResponse): void {
+    const requestId = crypto.randomBytes(8).toString('hex')
+    let settled = false
+
+    const respond = (decision: PermissionDecision | null) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      if (decision) {
+        const body = JSON.stringify({
+          hookSpecificOutput: {
+            hookEventName: 'PreToolUse',
+            ...decision,
+          },
+        })
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(body)
+      } else {
+        res.writeHead(200)
+        res.end()
+      }
+    }
+
+    const timer = setTimeout(() => respond(null), PERMISSION_DECISION_TIMEOUT_MS)
+
+    // If the listener (relay) is gone or throws, fall through silently.
+    try {
+      this._onDecisionRequest.fire({
+        requestId,
+        sessionId: payload.session_id,
+        toolName: payload.tool_name || 'unknown',
+        toolInput: payload.tool_input,
+        cwd: payload.cwd,
+        resolve: respond,
+      })
+    } catch (e) {
+      log.error('decision request fire failed:', e)
+      respond(null)
+    }
+
+    // If the request is aborted by Claude Code (it killed the hook because the
+    // hook entry timeout fired), drop the pending state so the relay can't write
+    // to a dead socket later.
+    res.on('close', () => {
+      if (!settled) {
+        settled = true
+        clearTimeout(timer)
+      }
+    })
+  }
+
   private handleNotification(payload: HookPayload): void {
     if (payload.notification_type !== 'permission_prompt') return
 
@@ -343,5 +451,6 @@ export class HookServer implements vscode.Disposable {
     }
     this.sessionState.clear()
     this._onEvent.dispose()
+    this._onDecisionRequest.dispose()
   }
 }

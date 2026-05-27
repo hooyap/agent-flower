@@ -21,9 +21,17 @@ const DISCOVERY_DIR = path.join(os.homedir(), '.claude', 'agent-flow')
 const HOOK_SCRIPT_PATH = path.join(DISCOVERY_DIR, 'hook.js')
 const SETTINGS_PATH = path.join(os.homedir(), '.claude', 'settings.json')
 
-const HOOK_TIMEOUT_S = 2
+// Bumped from 2s to 30s to give PreToolUse a chance to wait for a web-side
+// permission decision. Non-decision events still exit as soon as their POST
+// completes, so this doesn't slow down anything other than blocked PreToolUse.
+const HOOK_TIMEOUT_S = 30
 const HOOK_SAFETY_MARGIN_MS = 500
 const HOOK_FORWARD_TIMEOUT_MS = 1000
+// Upper bound for how long a PreToolUse hook will wait for a decision body.
+// Must be < HOOK_TIMEOUT_S * 1000 - HOOK_SAFETY_MARGIN_MS, AND must be a few
+// seconds shorter than HookServer's PERMISSION_DECISION_TIMEOUT_MS so the
+// relay always closes the response before we time out.
+const HOOK_DECISION_TIMEOUT_MS = 28000
 const HOOK_COMMAND_MARKER = 'agent-flow/hook.js'
 
 // ─── Resolve node path ──────────────────────────────────────────────────────
@@ -118,6 +126,42 @@ process.stdin.on('end', () => {
 
   if (!targets.length) process.exit(0);
 
+  // PreToolUse: ask the most-specific target (or the first wildcard if no
+  // specifics) for a decision, capture its response body, write it to stdout.
+  // Only one target is queried — multiple relays answering would race and
+  // produce ambiguous decisions for Claude Code.
+  let eventName = '';
+  try { eventName = (JSON.parse(input) || {}).hook_event_name || ''; } catch {}
+
+  if (eventName === 'PreToolUse') {
+    const { d } = targets[0];
+    let settled = false;
+    const finish = () => { if (settled) return; settled = true; process.exit(0); };
+
+    const req = http.request({
+      hostname: '127.0.0.1', port: d.port, method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-hook-wait-decision': '1',
+      },
+      timeout: ${HOOK_DECISION_TIMEOUT_MS},
+    }, res => {
+      let chunks = [];
+      res.on('data', c => chunks.push(c));
+      res.on('end', () => {
+        const body = Buffer.concat(chunks).toString('utf8');
+        if (body) try { process.stdout.write(body); } catch {}
+        finish();
+      });
+    });
+    req.on('error', finish);
+    req.on('timeout', () => { req.destroy(); finish(); });
+    req.write(input);
+    req.end();
+    return;
+  }
+
+  // Everything else: fire-and-forget fan-out (observe-only).
   let pending = targets.length;
   for (const { d } of targets) {
     let settled = false;
