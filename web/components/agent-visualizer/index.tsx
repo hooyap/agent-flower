@@ -24,6 +24,7 @@ import { MOCK_DURATION } from "@/lib/mock-scenario"
 import { MessageFeedPanel } from "./message-feed-panel"
 import { TopBar } from "./top-bar"
 import { useAudioEffects } from "@/hooks/use-audio-effects"
+import { PermissionOverlay } from "../permission-overlay"
 
 export function AgentVisualizer() {
   const bridge = useVSCodeBridge()
@@ -409,6 +410,9 @@ export function AgentVisualizer() {
         onToggleTimeline={() => setShowTimeline(prev => !prev)}
         onToggleMute={handleToggleMute}
       />
+
+      {/* Permission overlay — embedded card, scoped to current session */}
+      <PermissionOverlay currentSessionId={bridge.selectedSessionId} />
     </div>
     </OpenFileProvider>
   )
