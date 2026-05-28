@@ -83,6 +83,10 @@ function broadcast(data: string) {
 // ─── Event buffering ────────────────────────────────────────────────────────
 
 const eventBuffer = new Map<string, AgentEvent[]>()
+/** Per-session monotonic counter. Survives buffer truncation: web clients
+ *  use this to ask "give me events after seq N" instead of holding the log
+ *  themselves. Reset only on relay process restart. */
+const seqCounters = new Map<string, number>()
 
 function broadcastEvent(event: AgentEvent) {
   sessionEventCount++
@@ -94,6 +98,10 @@ function broadcastEvent(event: AgentEvent) {
   log(`[event] ${event.type} (session ${sid})`)
 
   if (event.sessionId) {
+    const nextSeq = (seqCounters.get(event.sessionId) || 0) + 1
+    seqCounters.set(event.sessionId, nextSeq)
+    event = { ...event, seq: nextSeq }
+
     let buf = eventBuffer.get(event.sessionId) || []
     buf.push(event)
     if (buf.length > MAX_EVENT_BUFFER) {
@@ -364,6 +372,21 @@ function removeDiscoveryFile() {
 
 // ─── Public API ─────────────────────────────────────────────────────────────
 
+export interface SessionEventsResult {
+  /** Events from the relay's per-session buffer with seq > afterSeq.
+   *  Sorted by ascending seq. */
+  events: AgentEvent[]
+  /** Highest seq currently issued for this session. The client should treat
+   *  this as the watermark to continue from via live SSE events. */
+  lastSeq: number
+  /** Lowest seq still in the buffer. If afterSeq < oldestSeq - 1, the
+   *  client missed events (buffer was truncated past them) and should
+   *  treat its prior state as stale — typically meaning "rebuild from 0". */
+  oldestSeq: number
+  /** True if the session exists at all (has ever received an event). */
+  known: boolean
+}
+
 export interface Relay {
   /** Handle an incoming SSE connection */
   handleSSE: (req: http.IncomingMessage, res: http.ServerResponse) => void
@@ -371,6 +394,10 @@ export interface Relay {
    *  Returns true if the request was found and resolved, false if it was
    *  already settled (timed out or aborted) or never existed. */
   resolvePermission: (requestId: string, decision: PermissionDecision | null) => boolean
+  /** Fetch buffered events for a session with seq > afterSeq. Web clients
+   *  call this on session switch to catch up without keeping the log
+   *  themselves. */
+  getSessionEvents: (sessionId: string, afterSeq: number) => SessionEventsResult
   /** Clean up all resources */
   dispose: () => void
 }
@@ -423,12 +450,33 @@ export async function createRelay(options: RelayOptions): Promise<Relay> {
       throw new Error('Failed to start hook server (port in use)')
     }
 
+    // Route hook events through broadcastEvent too so they pick up a seq
+    // and land in eventBuffer — otherwise web clients couldn't fetch them
+    // when switching sessions. Dedup against the transcript-parser path is
+    // already handled by seenToolUseIds in the parser.
     hookServer.onEvent((event: AgentEvent) => {
-      broadcast(JSON.stringify({ type: 'agent-event', event }))
+      broadcastEvent(event)
     })
 
     hookServer.onDecisionRequest((req: PermissionDecisionRequest) => {
+      // Fast fall-through when nobody's watching — without this, every single
+      // tool call stalls Claude for ~25s while the hook waits for a web user
+      // who isn't there. The cost of a missed intercept is small (Claude
+      // just uses its default permission UI in the terminal); the cost of
+      // stalling Claude every tool call is large.
+      if (sseClients.size === 0) {
+        try { req.resolve(null) } catch { /* ignore */ }
+        return
+      }
+
       pendingDecisions.set(req.requestId, req.resolve)
+      // Overlay-only signal — PreToolUse fires for EVERY tool call regardless
+      // of whether Claude would have auto-approved it (allowlist, prior always-
+      // allow, etc.), so we deliberately do NOT promote it to a real
+      // `permission_requested` AgentEvent. The simulation's waiting_permission
+      // state is reserved for the Notification.permission_prompt hook path,
+      // which only fires when Claude is actually stuck. That keeps the canvas
+      // tint accurate.
       broadcast(JSON.stringify({
         type: 'permission-request',
         request: {
@@ -567,6 +615,17 @@ export async function createRelay(options: RelayOptions): Promise<Relay> {
       pendingDecisions.delete(requestId)
       try { resolve(decision) } catch { /* response may have been aborted */ }
       return true
+    },
+
+    getSessionEvents(sessionId: string, afterSeq: number): SessionEventsResult {
+      const buf = eventBuffer.get(sessionId)
+      const lastSeq = seqCounters.get(sessionId) || 0
+      if (!buf || buf.length === 0) {
+        return { events: [], lastSeq, oldestSeq: lastSeq, known: lastSeq > 0 }
+      }
+      const oldestSeq = buf[0].seq ?? 0
+      const events = buf.filter(e => (e.seq ?? 0) > afterSeq)
+      return { events, lastSeq, oldestSeq, known: true }
     },
 
     dispose() {

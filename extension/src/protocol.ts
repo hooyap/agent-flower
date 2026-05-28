@@ -26,6 +26,12 @@ export interface AgentEvent {
   type: AgentEventType
   payload: Record<string, unknown>
   sessionId?: string
+  /** Monotonic per-session sequence number, stamped by the relay when the
+   *  event enters the broadcast pipeline. Undefined before that point and
+   *  for events constructed in tests/mocks. Used by web clients to fetch
+   *  "events after seq N" on session switch instead of holding the log
+   *  themselves. */
+  seq?: number
 }
 
 export interface SessionInfo {

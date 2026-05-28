@@ -21,12 +21,14 @@ interface BridgeHookResult {
   sessions: SessionInfo[]
   /** Currently selected session ID */
   selectedSessionId: string | null
-  /** Select a session to view (does not flush events — call flushSessionEvents after state swap). */
+  /** Select a session to view (does not fetch events — call fetchSessionEvents after state swap). */
   selectSession: (sessionId: string | null) => void
-  /** Flush buffered events for a session into pending. Call from useLayoutEffect after state swap. */
-  flushSessionEvents: (sessionId: string, fromIndex?: number) => void
-  /** Get the current event count for a session (for save/restore) */
-  getSessionEventCount: (sessionId: string) => number
+  /** Fetch events for a session from the relay (seq > afterSeq) and push them
+   *  into pending. Resolves once events are queued; the animation frame will
+   *  drain them on the next tick. */
+  fetchSessionEvents: (sessionId: string, afterSeq?: number) => Promise<void>
+  /** Highest seq applied for a session — opaque token for save/restore. */
+  getSessionSeq: (sessionId: string) => number
   /** Ref to the currently selected session ID — updated synchronously, not via React state */
   selectedSessionIdRef: React.RefObject<string | null>
   /** Session IDs that have received events while not selected */
@@ -57,7 +59,16 @@ export function useVSCodeBridge(): BridgeHookResult {
   const [sessions, setSessions] = useState<SessionInfo[]>([])
   const [selectedSessionId, setSelectedSessionId] = useState<string | null>(null)
   const selectedSessionIdRef = useRef<string | null>(null)
-  const sessionEventsRef = useRef<Map<string, SimulationEvent[]>>(new Map())
+  /** Highest seq seen per session — opaque watermark. Updated by both live SSE
+   *  events and fetchSessionEvents responses. Bounded by session count, not
+   *  event count, so it does NOT leak the way the old sessionEventsRef did. */
+  const lastSeqRef = useRef<Map<string, number>>(new Map())
+  /** While a switch is pending, live events for the target session pile up here
+   *  instead of going into pendingEventsRef directly, so a fetch in flight
+   *  can complete and have its result applied BEFORE the live tail. After the
+   *  fetch returns, buffered events with seq > fetch.lastSeq get appended.
+   *  Each entry carries the original seq so dedup is exact. */
+  const switchBufferRef = useRef<{ sessionId: string | null; events: Array<{ event: SimulationEvent; seq: number | undefined }> }>({ sessionId: null, events: [] })
   /** True while a session switch is pending (between auto-select and useLayoutEffect).
    *  Prevents the animation frame from processing events in the wrong simulation context. */
   const sessionSwitchPendingRef = useRef(false)
@@ -108,9 +119,9 @@ export function useVSCodeBridge(): BridgeHookResult {
       setUseMockData(false)
     })
 
-    // Listen for events — buffer by session, deliver to pending if session matches.
-    // selectedSessionIdRef is updated synchronously (not via React state) so it's
-    // always current even before React re-renders.
+    // Live event handler. Relay is the source-of-truth for history; web only
+    // applies what's relevant to the currently-visible simulation. Buffer for
+    // session-switch races; dedup by seq when out-of-order or replayed.
     const unsubEvent = bridge.onEvent((event: AgentEvent) => {
       const simEvent: SimulationEvent = {
         time: event.time,
@@ -119,18 +130,23 @@ export function useVSCodeBridge(): BridgeHookResult {
         sessionId: event.sessionId,
       }
 
-      // Always buffer by session (for replay on session switch)
-      if (event.sessionId) {
-        const buf = sessionEventsRef.current.get(event.sessionId) || []
-        buf.push(simEvent)
-        sessionEventsRef.current.set(event.sessionId, buf)
+      // Dedup + watermark update. Relay stamps seq monotonically per session;
+      // an event with seq <= our high-water mark has already been applied
+      // (either by an earlier live delivery or by fetchSessionEvents).
+      if (event.sessionId && typeof event.seq === 'number') {
+        const lastSeq = lastSeqRef.current.get(event.sessionId) || 0
+        if (event.seq <= lastSeq) return
+        lastSeqRef.current.set(event.sessionId, event.seq)
       }
 
-      // Deliver to pending if session matches (ref is always current).
-      // Skip if a session switch is pending — useLayoutEffect will flush
-      // from the session buffer once the simulation state is swapped.
       const selected = selectedSessionIdRef.current
-      if (selected && event.sessionId === selected && !sessionSwitchPendingRef.current) {
+
+      // If we're switching INTO this session right now, stash the event in
+      // the switch buffer so fetchSessionEvents can interleave it correctly.
+      if (sessionSwitchPendingRef.current && event.sessionId
+          && switchBufferRef.current.sessionId === event.sessionId) {
+        switchBufferRef.current.events.push({ event: simEvent, seq: event.seq })
+      } else if (selected && event.sessionId === selected && !sessionSwitchPendingRef.current) {
         pendingEventsRef.current.push(simEvent)
         setEventVersion(v => v + 1)
       } else if (event.sessionId && event.sessionId !== selected) {
@@ -176,7 +192,8 @@ export function useVSCodeBridge(): BridgeHookResult {
         setSelectedSessionId(null)
         selectedSessionIdRef.current = null
         pendingEventsRef.current.length = 0
-        sessionEventsRef.current.clear()
+        lastSeqRef.current.clear()
+        switchBufferRef.current = { sessionId: null, events: [] }
         setSessionsWithActivity(new Set())
         dismissedSessionsRef.current.clear()
         setEventVersion(v => v + 1)
@@ -212,13 +229,24 @@ export function useVSCodeBridge(): BridgeHookResult {
           }
           return [...prev, session]
         })
-        // Auto-select newly started session.
-        // Set switch-pending flag to prevent the animation frame from processing
-        // events in the wrong simulation state before useLayoutEffect swaps it.
-        sessionSwitchPendingRef.current = true
-        pendingEventsRef.current.length = 0
-        selectedSessionIdRef.current = session.id
-        setSelectedSessionId(session.id)
+        // Auto-select ONLY when nothing is selected yet (cold-start convenience).
+        // Otherwise leave selection alone — users may have this tab pinned to
+        // a specific session while monitoring others in separate browser tabs.
+        // New sessions still appear in the tab list and flash sessionsWithActivity
+        // so they're not invisible; they just don't yank focus.
+        if (!selectedSessionIdRef.current) {
+          sessionSwitchPendingRef.current = true
+          pendingEventsRef.current.length = 0
+          selectedSessionIdRef.current = session.id
+          setSelectedSessionId(session.id)
+        } else if (session.id !== selectedSessionIdRef.current) {
+          setSessionsWithActivity(prev => {
+            if (prev.has(session.id)) return prev
+            const next = new Set(prev)
+            next.add(session.id)
+            return next
+          })
+        }
       } else if (type === 'updated') {
         const { sessionId, label } = data as { sessionId: string; label: string }
         setSessions(prev => prev.map(s =>
@@ -265,18 +293,62 @@ export function useVSCodeBridge(): BridgeHookResult {
     }
   }, [])
 
-  /** Flush buffered events for the selected session into pending.
-   *  Must be called from useLayoutEffect AFTER simulation state is saved/swapped. */
-  const flushSessionEvents = useCallback((sessionId: string, fromIndex = 0) => {
+  /** Fetch this session's events (seq > afterSeq) from the relay and push
+   *  them into pending. Handles three things at once:
+   *    1. Drains any live events that arrived during the switch (switchBuffer)
+   *    2. Dedups against what the fetch already returned (by seq)
+   *    3. Clears sessionSwitchPendingRef so live events resume going to pending
+   *
+   *  Race-free with concurrent live arrivals: events that arrive AFTER fetch
+   *  returns but BEFORE we clear switchPending also land in switchBuffer and
+   *  get drained synchronously here. Events arriving after switchPending=false
+   *  flow through the normal live path and are deduped by seq watermark. */
+  const fetchSessionEvents = useCallback(async (sessionId: string, afterSeq = 0): Promise<void> => {
+    // Subscribe live arrivals for this session into the switch buffer.
+    switchBufferRef.current = { sessionId, events: [] }
+    sessionSwitchPendingRef.current = true
+
+    const port = process.env.NEXT_PUBLIC_RELAY_PORT || ''
+    const base = port ? `http://127.0.0.1:${port}` : ''
+    let result: { events: AgentEvent[]; lastSeq: number; oldestSeq: number; known: boolean } = {
+      events: [], lastSeq: 0, oldestSeq: 0, known: false,
+    }
+    try {
+      const r = await fetch(`${base}/sessions/${encodeURIComponent(sessionId)}/events?after=${afterSeq}`)
+      if (r.ok) result = await r.json()
+    } catch {
+      // Relay unreachable — clear switch state and bail. The animation frame
+      // sees an empty pending; user will get live events but no history.
+    }
+
+    // Race-free drain: append fetched, then any switchBuffer events with
+    // seq > fetch.lastSeq (i.e. arrived after the relay snapshotted).
+    // The switch buffer is keyed by sessionId so events from OTHER sessions
+    // that arrived in parallel don't get dragged into pending.
+    const fetched = result.events.map(e => ({
+      time: e.time,
+      type: e.type as SimulationEvent['type'],
+      payload: e.payload,
+      sessionId: e.sessionId,
+    }))
+    const liveTail = switchBufferRef.current.events
+      .filter(({ seq }) => seq === undefined || seq > result.lastSeq)
+      .map(({ event }) => event)
+    pendingEventsRef.current.push(...fetched, ...liveTail)
+    switchBufferRef.current = { sessionId: null, events: [] }
     sessionSwitchPendingRef.current = false
-    const buffered = sessionEventsRef.current.get(sessionId) || []
-    pendingEventsRef.current.length = 0
-    pendingEventsRef.current.push(...buffered.slice(fromIndex))
+
+    // Update high-water mark — already updated incrementally by live handler,
+    // but the fetch result may extend beyond what we saw live (events that
+    // were broadcast before our SSE subscription caught up).
+    const prevSeq = lastSeqRef.current.get(sessionId) || 0
+    lastSeqRef.current.set(sessionId, Math.max(prevSeq, result.lastSeq))
+
     setEventVersion(v => v + 1)
   }, [])
 
-  const getSessionEventCount = useCallback((sessionId: string): number => {
-    return sessionEventsRef.current.get(sessionId)?.length ?? 0
+  const getSessionSeq = useCallback((sessionId: string): number => {
+    return lastSeqRef.current.get(sessionId) ?? 0
   }, [])
 
   const dismissedSessionsRef = useRef<Map<string, SessionInfo>>(new Map())
@@ -311,8 +383,8 @@ export function useVSCodeBridge(): BridgeHookResult {
     selectedSessionId,
     selectedSessionIdRef,
     selectSession,
-    flushSessionEvents,
-    getSessionEventCount,
+    fetchSessionEvents,
+    getSessionSeq,
     sessionsWithActivity,
     removeSession,
   }

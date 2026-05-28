@@ -11,6 +11,8 @@ export interface AgentEvent {
   type: string
   payload: Record<string, unknown>
   sessionId?: string
+  /** Monotonic per-session sequence number, stamped by the relay. */
+  seq?: number
 }
 
 export interface SessionInfo {

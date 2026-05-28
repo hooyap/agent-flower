@@ -38,6 +38,20 @@ async function main() {
       return relay.handleSSE(req, res)
     }
 
+    // GET /sessions/:id/events?after=N — historical events for one session.
+    // Web clients call this on session switch to catch up without holding
+    // the full event log themselves.
+    const sessionEventsMatch = req.url && req.method === 'GET' && req.url.match(/^\/sessions\/([^/?]+)\/events(?:\?(.*))?$/)
+    if (sessionEventsMatch) {
+      const sessionId = decodeURIComponent(sessionEventsMatch[1])
+      const params = new URLSearchParams(sessionEventsMatch[2] || '')
+      const afterSeq = Number(params.get('after') || '0') || 0
+      const result = relay.getSessionEvents(sessionId, afterSeq)
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify(result))
+      return
+    }
+
     if (req.url === '/permission-response' && req.method === 'POST') {
       let body = ''
       req.on('data', (chunk: Buffer) => {

@@ -92,33 +92,66 @@ export function AgentVisualizer() {
   // so sessions stay up to date and switching is instant.
   // useLayoutEffect ensures restart happens synchronously before any animation
   // frame can consume and discard events from pendingEventsRef.
-  const sessionCacheRef = useRef<Map<string, { snapshot: ReturnType<typeof saveSnapshot>; eventCount: number }>>(new Map())
+  // Per-session set of sessions currently showing a PreToolUse permission
+  // overlay. Driven by two custom events emitted by PermissionOverlay so the
+  // canvas tint stays exactly in lockstep with the overlay's visibility,
+  // instead of waiting for Claude's eventual Notification.permission_prompt.
+  const [pendingPermissionSessions, setPendingPermissionSessions] = useState<Set<string>>(new Set())
+  useEffect(() => {
+    const onPending = (e: Event) => {
+      const sid = (e as CustomEvent).detail?.sessionId
+      if (!sid) return
+      setPendingPermissionSessions(prev => {
+        if (prev.has(sid)) return prev
+        const next = new Set(prev); next.add(sid); return next
+      })
+    }
+    const onResolved = (e: Event) => {
+      const sid = (e as CustomEvent).detail?.sessionId
+      if (!sid) return
+      setPendingPermissionSessions(prev => {
+        if (!prev.has(sid)) return prev
+        const next = new Set(prev); next.delete(sid); return next
+      })
+    }
+    window.addEventListener('agent-flow:permission-pending', onPending)
+    window.addEventListener('agent-flow:permission-resolved', onResolved)
+    return () => {
+      window.removeEventListener('agent-flow:permission-pending', onPending)
+      window.removeEventListener('agent-flow:permission-resolved', onResolved)
+    }
+  }, [])
+  const permissionOverlayActive = !!(bridge.selectedSessionId && pendingPermissionSessions.has(bridge.selectedSessionId))
+
+  const sessionCacheRef = useRef<Map<string, { snapshot: ReturnType<typeof saveSnapshot>; lastSeq: number }>>(new Map())
   const prevSelectedRef = useRef<string | null>(null)
   useLayoutEffect(() => {
     if (bridge.selectedSessionId && bridge.selectedSessionId !== prevSelectedRef.current) {
-      // Save outgoing session state (if any)
+      // Save outgoing session state (snapshot + the seq watermark at save time)
       if (prevSelectedRef.current !== null) {
         sessionCacheRef.current.set(prevSelectedRef.current, {
           snapshot: saveSnapshot(),
-          eventCount: bridge.getSessionEventCount(prevSelectedRef.current),
+          lastSeq: bridge.getSessionSeq(prevSelectedRef.current),
         })
       }
 
-      // Restore or cold-start the incoming session, then flush events.
-      // Flushing happens HERE (after state swap) to prevent the animation
-      // frame from processing events in the wrong simulation context.
+      // Restore or cold-start the incoming session. fetchSessionEvents is
+      // async (hits the relay's HTTP endpoint) but we don't await — the
+      // animation frame is gated by sessionSwitchPendingRef inside the
+      // bridge until the fetch resolves and pushes events into pending.
       const cached = sessionCacheRef.current.get(bridge.selectedSessionId)
+      const sessionId = bridge.selectedSessionId
       if (cached) {
         restoreSnapshot(cached.snapshot)
-        bridge.flushSessionEvents(bridge.selectedSessionId, cached.eventCount)
+        void bridge.fetchSessionEvents(sessionId, cached.lastSeq)
       } else {
         restart()
-        bridge.flushSessionEvents(bridge.selectedSessionId)
+        void bridge.fetchSessionEvents(sessionId, 0)
       }
 
       prevSelectedRef.current = bridge.selectedSessionId
     }
-  }, [bridge.selectedSessionId, restart, bridge.flushSessionEvents, saveSnapshot, restoreSnapshot, bridge.getSessionEventCount])
+  }, [bridge.selectedSessionId, restart, bridge.fetchSessionEvents, saveSnapshot, restoreSnapshot, bridge.getSessionSeq])
 
   // Timeline events — incremental: only processes new conversation messages
   const timelineCacheRef = useRef<{
@@ -280,6 +313,7 @@ export function AgentVisualizer() {
         onDiscoveryClick={selection.handleDiscoveryClick}
         selectedDiscoveryId={selection.selectedDiscoveryId}
         showCostOverlay={showCostOverlay}
+        permissionOverlayActive={permissionOverlayActive}
       />
 
       {/* Message feed panel (top-left) */}
