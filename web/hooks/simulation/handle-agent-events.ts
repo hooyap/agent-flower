@@ -116,9 +116,10 @@ export function handleAgentComplete(
   ctx: ProcessEventContext,
 ): void {
   const name = asString(payload.name)
+  const sessionEnded = payload.sessionEnd === true
   const agent = state.agents.get(name)
   if (agent && agent.state !== 'complete') {
-    state.agents.set(name, { ...agent, state: 'complete', completeTime: currentTime })
+    state.agents.set(name, { ...agent, state: 'complete', completeTime: currentTime, sessionEnded: sessionEnded || agent.sessionEnded })
 
     const entry = state.timelineEntries.get(name)
     if (entry) {

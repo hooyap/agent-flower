@@ -36,6 +36,15 @@ export function updateDepthParticles(
   }
 }
 
+/** Visual attention cue applied to the entire canvas background.
+ *  'permission' — Claude is blocked waiting for a permission decision.
+ *  'idle'       — Claude finished a turn and the terminal is waiting for the
+ *                 user to type the next message.
+ *  Both render as a dark red wash so the user notices a tab needs attention.
+ *  'idle' is slightly less saturated so the two are distinguishable but both
+ *  read as "you owe Claude something". */
+export type AttentionTint = 'permission' | 'idle' | null
+
 export function drawBackground(
   ctx: CanvasRenderingContext2D,
   width: number,
@@ -45,10 +54,21 @@ export function drawBackground(
   showHexGrid: boolean,
   time: number,
   activeAgentPos?: { x: number; y: number; color: string },
+  attentionTint?: AttentionTint,
 ): void {
   // Deep void
   ctx.fillStyle = COLORS.void
   ctx.fillRect(0, 0, width, height)
+
+  // Attention wash — paints over the void before particles so depth particles
+  // still show through at full brightness. Pulses subtly with time.
+  if (attentionTint) {
+    const pulse = 0.5 + 0.5 * Math.sin(time * 1.8)
+    const base = attentionTint === 'permission' ? 0.32 : 0.18
+    const alpha = base + pulse * (attentionTint === 'permission' ? 0.10 : 0.06)
+    ctx.fillStyle = `rgba(120, 18, 18, ${alpha.toFixed(3)})`
+    ctx.fillRect(0, 0, width, height)
+  }
 
   // Ambient spotlight following active agent
   if (activeAgentPos) {

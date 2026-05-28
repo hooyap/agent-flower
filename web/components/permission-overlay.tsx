@@ -1,6 +1,6 @@
 'use client'
 
-import { useEffect, useState, useCallback } from 'react'
+import { useEffect, useState, useCallback, useRef } from 'react'
 
 interface PermissionRequest {
   requestId: string
@@ -43,10 +43,18 @@ const ARGS_PREVIEW_MAX = 180
 export function PermissionOverlay({ currentSessionId }: Props) {
   const [queue, setQueue] = useState<PermissionRequest[]>([])
   const [expanded, setExpanded] = useState<Record<string, boolean>>({})
+  // Mirror state for synchronous reads from the message handler — avoids
+  // running side-effects inside setQueue's updater function, which React
+  // warns about because the updater runs during render/commit.
+  const queueRef = useRef<PermissionRequest[]>([])
+  queueRef.current = queue
 
   /** Fire-and-forget POST to release a parked hook with the given decision.
-   *  `null` = fall-through (Claude Code uses its default permission UI). */
-  const sendDecision = useCallback((requestId: string, decision: Decision | null) => {
+   *  `null` = fall-through (Claude Code uses its default permission UI).
+   *  Also dispatches a local custom event so the canvas tint listener can
+   *  clear immediately, in lockstep with the queue change. */
+  const sendDecision = useCallback((requestId: string, sessionId: string, decision: Decision | null) => {
+    window.dispatchEvent(new CustomEvent('agent-flow:permission-resolved', { detail: { requestId, sessionId } }))
     fetch(`${relayBase()}/permission-response`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -60,25 +68,28 @@ export function PermissionOverlay({ currentSessionId }: Props) {
       if (!data || data.type !== 'permission-request') return
       const req = data.request as PermissionRequest
       if (!req?.requestId) return
-      setQueue(prev => {
-        if (prev.find(p => p.requestId === req.requestId)) return prev
-        // Per-session overwrite: at any moment Claude has at most one PreToolUse
-        // hook in-flight per session. A new request for the same session means
-        // the previous one is either resolved (and already gone) or stale
-        // (Claude moved on / was killed). Release the stale one with null so
-        // the relay can drop the parked response immediately.
-        const stale = prev.filter(p => p.sessionId === req.sessionId)
-        for (const s of stale) sendDecision(s.requestId, null)
-        return [...prev.filter(p => p.sessionId !== req.sessionId), req]
-      })
+
+      // Compute everything outside setQueue's updater so side effects (event
+      // dispatch + sendDecision fetch) don't run during React's render phase.
+      const current = queueRef.current
+      if (current.find(p => p.requestId === req.requestId)) return
+      // Per-session overwrite: at any moment Claude has at most one PreToolUse
+      // hook in-flight per session. Release stale ones so the relay drops
+      // their parked response immediately instead of timing out.
+      const stale = current.filter(p => p.sessionId === req.sessionId)
+      const next = [...current.filter(p => p.sessionId !== req.sessionId), req]
+
+      setQueue(next)
+      window.dispatchEvent(new CustomEvent('agent-flow:permission-pending', { detail: { sessionId: req.sessionId } }))
+      for (const s of stale) sendDecision(s.requestId, s.sessionId, null)
     }
     window.addEventListener('message', handler)
     return () => window.removeEventListener('message', handler)
   }, [sendDecision])
 
-  const respond = useCallback((requestId: string, decision: Decision | null) => {
+  const respond = useCallback((requestId: string, sessionId: string, decision: Decision | null) => {
     setQueue(prev => prev.filter(p => p.requestId !== requestId))
-    sendDecision(requestId, decision)
+    sendDecision(requestId, sessionId, decision)
   }, [sendDecision])
 
   if (!currentSessionId) return null
@@ -131,20 +142,20 @@ export function PermissionOverlay({ currentSessionId }: Props) {
       <div className="px-3 pb-3 flex gap-1.5 justify-end">
         <button
           className="px-2.5 py-1 rounded text-[11px] text-gray-400 hover:bg-gray-800/60 border border-transparent"
-          onClick={() => respond(current.requestId, null)}
+          onClick={() => respond(current.requestId, current.sessionId, null)}
           title="Let Claude Code use its default permission UI"
         >
           ask
         </button>
         <button
           className="px-2.5 py-1 rounded text-[11px] text-red-300 hover:bg-red-500/10 border border-red-500/40"
-          onClick={() => respond(current.requestId, { permissionDecision: 'deny', permissionDecisionReason: 'denied via Agent Flow' })}
+          onClick={() => respond(current.requestId, current.sessionId, { permissionDecision: 'deny', permissionDecisionReason: 'denied via Agent Flow' })}
         >
           deny
         </button>
         <button
           className="px-2.5 py-1 rounded text-[11px] bg-cyan-500 text-black hover:bg-cyan-400 font-medium"
-          onClick={() => respond(current.requestId, { permissionDecision: 'allow', permissionDecisionReason: 'allowed via Agent Flow' })}
+          onClick={() => respond(current.requestId, current.sessionId, { permissionDecision: 'allow', permissionDecisionReason: 'allowed via Agent Flow' })}
         >
           allow
         </button>

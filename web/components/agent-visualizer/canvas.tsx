@@ -41,12 +41,18 @@ interface CanvasProps {
   onDiscoveryClick?: (discoveryId: string | null) => void
   selectedDiscoveryId?: string | null
   showCostOverlay?: boolean
+  /** True when the PermissionOverlay is currently showing a PreToolUse decision
+   *  request for the visible session. Drives the canvas tint in lockstep with
+   *  the overlay's appearance/dismissal so the user gets immediate visual
+   *  confirmation a tab needs attention. */
+  permissionOverlayActive?: boolean
 }
 
 export function AgentCanvas({
   simulationRef,
   selectedAgentId, hoveredAgentId, showStats, showHexGrid, zoomToFitTrigger, pauseAutoFit,
   onAgentClick, onAgentHover, onAgentDrag, onContextMenu, onToolCallClick, selectedToolCallId, onDiscoveryClick, selectedDiscoveryId, showCostOverlay,
+  permissionOverlayActive,
 }: CanvasProps) {
   const containerRef = useRef<HTMLDivElement>(null)
   const mainCanvasRef = useRef<HTMLCanvasElement>(null)
@@ -98,6 +104,7 @@ export function AgentCanvas({
     onAgentDrag, onAgentClick, onAgentHover, onContextMenu,
     onToolCallClick, onDiscoveryClick,
     isDragging: prev?.isDragging ?? false,
+    permissionOverlayActive: permissionOverlayActive ?? false,
   })
   const drawPropsRef = useRef(makeDrawProps())
   drawPropsRef.current = makeDrawProps(drawPropsRef.current)
@@ -209,8 +216,13 @@ export function AgentCanvas({
       if (canvas.width !== w * dpr || canvas.height !== h * dpr) {
         canvas.width = w * dpr
         canvas.height = h * dpr
-        ctx.scale(dpr, dpr)
       }
+      // Reset to identity then apply DPR every frame. Doing it only on resize
+      // is fragile: anything that re-pops the transform stack to identity
+      // (HMR canvas re-mount, an unbalanced restore deep in a draw helper,
+      // a future code path that calls setTransform) silently breaks the DPR
+      // and the framebuffer renders into the top-left quadrant only.
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
 
       // Camera physics (inertia + auto-fit)
       updateCamera(isDragging, pauseAutoFit)
@@ -239,14 +251,24 @@ export function AgentCanvas({
       updateDepthParticles(depthParticlesRef.current, deltaTime, w, h)
 
       let activeAgentPos: { x: number; y: number; color: string } | undefined
+      let attentionTint: 'permission' | 'idle' | null = drawPropsRef.current.permissionOverlayActive ? 'permission' : null
       for (const [, agent] of agents) {
-        if (agent.state === 'thinking' || agent.state === 'tool_calling' || agent.state === 'waiting_permission') {
+        if (!activeAgentPos && (agent.state === 'thinking' || agent.state === 'tool_calling' || agent.state === 'waiting_permission')) {
           activeAgentPos = { x: agent.x, y: agent.y, color: getStateColor(agent.state) }
-          break
+        }
+        // Tint the whole canvas when the orchestrator needs the user — either
+        // blocked on a permission decision (red) or idle at the terminal
+        // prompt waiting for the user to type (slightly dimmer red).
+        // Suppress on truly-ended sessions: SessionEnd hook also sets state to
+        // 'complete' but sets sessionEnded=true; nothing more is coming so the
+        // user has nothing to do.
+        if (agent.isMain && !attentionTint) {
+          if (agent.state === 'waiting_permission') attentionTint = 'permission'
+          else if (agent.state === 'complete' && !agent.sessionEnded) attentionTint = 'idle'
         }
       }
 
-      drawBackground(ctx, w, h, depthParticlesRef.current, transform, showHexGrid, timeRef.current, activeAgentPos)
+      drawBackground(ctx, w, h, depthParticlesRef.current, transform, showHexGrid, timeRef.current, activeAgentPos, attentionTint)
 
       ctx.save()
       ctx.translate(transform.x, transform.y)

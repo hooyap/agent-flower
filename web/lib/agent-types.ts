@@ -35,6 +35,12 @@ export interface Agent {
   task?: string
   spawnTime: number
   completeTime?: number
+  /** True when this agent transitioned to 'complete' via a SessionEnd hook
+   *  (real Claude Code session shutdown), as opposed to a Stop hook (Claude
+   *  just finished a turn and is waiting at the terminal for the next user
+   *  message). Used by the canvas to suppress the "waiting for user" tint
+   *  on truly-ended sessions. */
+  sessionEnded?: boolean
   opacity: number
   scale: number
   /** Queued text bubbles shown on canvas — newest pushed to end */
