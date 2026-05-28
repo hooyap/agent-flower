@@ -14,6 +14,11 @@ import { createLogger } from './logger'
 
 const log = createLogger('HookServer')
 
+function headerToString(v: string | string[] | undefined): string | undefined {
+  if (Array.isArray(v)) return v[0]
+  return v
+}
+
 /**
  * Lightweight HTTP server that receives Claude Code hook events.
  *
@@ -57,6 +62,13 @@ export interface PermissionDecisionRequest {
   toolName: string
   toolInput: Record<string, unknown> | undefined
   cwd: string | undefined
+  /** iTerm2 session UUID inherited via ITERM_SESSION_ID env var by the hook
+   *  process. Lets the iterm-focus helper jump straight to the right pane
+   *  instead of guessing by cwd. Undefined for non-iTerm terminals. */
+  itermSessionId: string | undefined
+  /** TERM_PROGRAM env var ("iTerm.app", "Apple_Terminal", "WarpTerminal"…)
+   *  — primarily a sanity check that we're talking to an iTerm session. */
+  termProgram: string | undefined
   resolve: (decision: PermissionDecision | null) => void
 }
 
@@ -141,8 +153,10 @@ export class HookServer implements vscode.Disposable {
             // ask the relay for a decision, write it back to Claude Code.
             const wantDecision = req.headers['x-hook-wait-decision'] === '1'
             if (parsed.hook_event_name === 'PreToolUse' && wantDecision) {
+              const itermSessionId = headerToString(req.headers['x-iterm-session-id'])
+              const termProgram = headerToString(req.headers['x-term-program'])
               this.handleHook(parsed)
-              this.requestPermissionDecision(parsed, res)
+              this.requestPermissionDecision(parsed, res, itermSessionId, termProgram)
               return
             }
 
@@ -345,7 +359,12 @@ export class HookServer implements vscode.Disposable {
   /** Hold the PreToolUse response open while we ask the relay for a decision.
    *  Always ends `res` exactly once — either with the decision JSON or with
    *  an empty 200 (fall-through to Claude Code's default permission flow). */
-  private requestPermissionDecision(payload: HookPayload, res: http.ServerResponse): void {
+  private requestPermissionDecision(
+    payload: HookPayload,
+    res: http.ServerResponse,
+    itermSessionId?: string,
+    termProgram?: string,
+  ): void {
     const requestId = crypto.randomBytes(8).toString('hex')
     let settled = false
 
@@ -378,6 +397,8 @@ export class HookServer implements vscode.Disposable {
         toolName: payload.tool_name || 'unknown',
         toolInput: payload.tool_input,
         cwd: payload.cwd,
+        itermSessionId,
+        termProgram,
         resolve: respond,
       })
     } catch (e) {

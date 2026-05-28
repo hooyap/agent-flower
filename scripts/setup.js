@@ -138,12 +138,20 @@ process.stdin.on('end', () => {
     let settled = false;
     const finish = () => { if (settled) return; settled = true; process.exit(0); };
 
+    // Forward terminal identity so the relay can wake up the exact iTerm
+    // session running this Claude (when the user asks us to "open terminal").
+    // The hook process inherits env from Claude Code's shell, which is iTerm's
+    // shell, so ITERM_SESSION_ID is available here for free.
+    const extraHeaders = {};
+    if (process.env.ITERM_SESSION_ID) extraHeaders['x-iterm-session-id'] = process.env.ITERM_SESSION_ID;
+    if (process.env.TERM_PROGRAM) extraHeaders['x-term-program'] = process.env.TERM_PROGRAM;
+
     const req = http.request({
       hostname: '127.0.0.1', port: d.port, method: 'POST',
-      headers: {
+      headers: Object.assign({
         'Content-Type': 'application/json',
         'x-hook-wait-decision': '1',
-      },
+      }, extraHeaders),
       timeout: ${HOOK_DECISION_TIMEOUT_MS},
     }, res => {
       let chunks = [];

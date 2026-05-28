@@ -485,9 +485,25 @@ export async function createRelay(options: RelayOptions): Promise<Relay> {
           toolName: req.toolName,
           toolInput: req.toolInput,
           cwd: req.cwd,
+          itermSessionId: req.itermSessionId,
+          termProgram: req.termProgram,
           time: Date.now(),
         },
       }))
+
+      // Mirror HookServer's PERMISSION_DECISION_TIMEOUT_MS plus a small grace
+      // window: by the time this fires, the hook script has already returned
+      // empty body to Claude (fall-through). Tell web clients so the overlay
+      // can swap allow/deny buttons for "open terminal" — the hook is dead,
+      // the user has to answer in iTerm now.
+      setTimeout(() => {
+        if (!pendingDecisions.delete(req.requestId)) return
+        broadcast(JSON.stringify({
+          type: 'permission-expired',
+          requestId: req.requestId,
+          sessionId: req.sessionId,
+        }))
+      }, 25_500)
     })
 
     writeDiscoveryFile(hookPort, workspace, globalMode)

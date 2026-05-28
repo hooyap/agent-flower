@@ -8,6 +8,10 @@ interface PermissionRequest {
   toolName: string
   toolInput?: Record<string, unknown>
   cwd?: string
+  /** Hook process inherits this from Claude Code's shell env. When present,
+   *  the iterm-focus helper jumps straight to that pane. */
+  itermSessionId?: string
+  termProgram?: string
   time: number
 }
 
@@ -43,6 +47,10 @@ const ARGS_PREVIEW_MAX = 180
 export function PermissionOverlay({ currentSessionId }: Props) {
   const [queue, setQueue] = useState<PermissionRequest[]>([])
   const [expanded, setExpanded] = useState<Record<string, boolean>>({})
+  /** Request IDs whose hook has timed out server-side. Buttons swap to a
+   *  single "open terminal" since allow/deny would 404 — the parked hook
+   *  is already closed and Claude is using its default permission UI. */
+  const [expired, setExpired] = useState<Set<string>>(new Set())
   // Mirror state for synchronous reads from the message handler — avoids
   // running side-effects inside setQueue's updater function, which React
   // warns about because the updater runs during render/commit.
@@ -65,23 +73,38 @@ export function PermissionOverlay({ currentSessionId }: Props) {
   useEffect(() => {
     const handler = (e: MessageEvent) => {
       const data = e.data
-      if (!data || data.type !== 'permission-request') return
-      const req = data.request as PermissionRequest
-      if (!req?.requestId) return
+      if (!data || typeof data.type !== 'string') return
 
-      // Compute everything outside setQueue's updater so side effects (event
-      // dispatch + sendDecision fetch) don't run during React's render phase.
-      const current = queueRef.current
-      if (current.find(p => p.requestId === req.requestId)) return
-      // Per-session overwrite: at any moment Claude has at most one PreToolUse
-      // hook in-flight per session. Release stale ones so the relay drops
-      // their parked response immediately instead of timing out.
-      const stale = current.filter(p => p.sessionId === req.sessionId)
-      const next = [...current.filter(p => p.sessionId !== req.sessionId), req]
+      if (data.type === 'permission-request') {
+        const req = data.request as PermissionRequest
+        if (!req?.requestId) return
 
-      setQueue(next)
-      window.dispatchEvent(new CustomEvent('agent-flow:permission-pending', { detail: { sessionId: req.sessionId } }))
-      for (const s of stale) sendDecision(s.requestId, s.sessionId, null)
+        // Compute everything outside setQueue's updater so side effects (event
+        // dispatch + sendDecision fetch) don't run during React's render phase.
+        const current = queueRef.current
+        if (current.find(p => p.requestId === req.requestId)) return
+        // Per-session overwrite: at any moment Claude has at most one PreToolUse
+        // hook in-flight per session. Release stale ones so the relay drops
+        // their parked response immediately instead of timing out.
+        const stale = current.filter(p => p.sessionId === req.sessionId)
+        const next = [...current.filter(p => p.sessionId !== req.sessionId), req]
+
+        setQueue(next)
+        window.dispatchEvent(new CustomEvent('agent-flow:permission-pending', { detail: { sessionId: req.sessionId } }))
+        for (const s of stale) sendDecision(s.requestId, s.sessionId, null)
+        return
+      }
+
+      if (data.type === 'permission-expired') {
+        // Server timed the hook out; swap buttons to "open terminal" since
+        // Claude is now showing its own permission UI in the user's iTerm.
+        const requestId = data.requestId
+        if (!requestId) return
+        setExpired(prev => {
+          if (prev.has(requestId)) return prev
+          const next = new Set(prev); next.add(requestId); return next
+        })
+      }
     }
     window.addEventListener('message', handler)
     return () => window.removeEventListener('message', handler)
@@ -89,8 +112,41 @@ export function PermissionOverlay({ currentSessionId }: Props) {
 
   const respond = useCallback((requestId: string, sessionId: string, decision: Decision | null) => {
     setQueue(prev => prev.filter(p => p.requestId !== requestId))
+    setExpired(prev => {
+      if (!prev.has(requestId)) return prev
+      const next = new Set(prev); next.delete(requestId); return next
+    })
     sendDecision(requestId, sessionId, decision)
   }, [sendDecision])
+
+  /** Fire-and-forget POST that asks the relay's iTerm helper to bring the
+   *  terminal running this session's Claude to the foreground. Used by:
+   *    - "ask" click: user wants to answer Claude's native prompt
+   *    - "open terminal" on an expired entry: hook is dead, user must answer
+   *      in iTerm regardless
+   *  Prefers itermSessionId (O(1) lookup) and falls back to cwd. */
+  const focusTerminal = useCallback((req: { cwd?: string; itermSessionId?: string; sessionId: string }) => {
+    if (!req.itermSessionId && !req.cwd) return
+    fetch(`${relayBase()}/focus-terminal`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        cwd: req.cwd,
+        sessionId: req.sessionId,
+        itermSessionId: req.itermSessionId,
+      }),
+    }).catch(() => { /* iTerm not running / not on macOS — silent */ })
+  }, [])
+
+  const dismissExpired = useCallback((req: PermissionRequest) => {
+    setQueue(prev => prev.filter(p => p.requestId !== req.requestId))
+    setExpired(prev => {
+      if (!prev.has(req.requestId)) return prev
+      const next = new Set(prev); next.delete(req.requestId); return next
+    })
+    window.dispatchEvent(new CustomEvent('agent-flow:permission-resolved', { detail: { requestId: req.requestId, sessionId: req.sessionId } }))
+    focusTerminal(req)
+  }, [focusTerminal])
 
   if (!currentSessionId) return null
   const visible = queue.filter(r => r.sessionId === currentSessionId)
@@ -102,6 +158,7 @@ export function PermissionOverlay({ currentSessionId }: Props) {
   const overflows = args.length > ARGS_PREVIEW_MAX
   const isExpanded = !!expanded[current.requestId]
   const displayArgs = overflows && !isExpanded ? args.slice(0, ARGS_PREVIEW_MAX) + '…' : args
+  const isExpired = expired.has(current.requestId)
 
   return (
     <div
@@ -111,7 +168,9 @@ export function PermissionOverlay({ currentSessionId }: Props) {
       onClick={(e) => e.stopPropagation()}
     >
       <div className="px-3 pt-2 pb-1 flex items-center justify-between border-b border-cyan-500/20">
-        <div className="text-[10px] uppercase tracking-widest text-cyan-400/80">Permission</div>
+        <div className={`text-[10px] uppercase tracking-widest ${isExpired ? 'text-red-400/80' : 'text-cyan-400/80'}`}>
+          {isExpired ? 'Permission — answer in iTerm' : 'Permission'}
+        </div>
         {remaining > 0 && (
           <div className="text-[10px] text-cyan-400/70">+{remaining} queued</div>
         )}
@@ -140,25 +199,40 @@ export function PermissionOverlay({ currentSessionId }: Props) {
       </div>
 
       <div className="px-3 pb-3 flex gap-1.5 justify-end">
-        <button
-          className="px-2.5 py-1 rounded text-[11px] text-gray-400 hover:bg-gray-800/60 border border-transparent"
-          onClick={() => respond(current.requestId, current.sessionId, null)}
-          title="Let Claude Code use its default permission UI"
-        >
-          ask
-        </button>
-        <button
-          className="px-2.5 py-1 rounded text-[11px] text-red-300 hover:bg-red-500/10 border border-red-500/40"
-          onClick={() => respond(current.requestId, current.sessionId, { permissionDecision: 'deny', permissionDecisionReason: 'denied via Agent Flow' })}
-        >
-          deny
-        </button>
-        <button
-          className="px-2.5 py-1 rounded text-[11px] bg-cyan-500 text-black hover:bg-cyan-400 font-medium"
-          onClick={() => respond(current.requestId, current.sessionId, { permissionDecision: 'allow', permissionDecisionReason: 'allowed via Agent Flow' })}
-        >
-          allow
-        </button>
+        {isExpired ? (
+          <button
+            className="px-2.5 py-1 rounded text-[11px] bg-red-500/90 text-white hover:bg-red-500 font-medium"
+            onClick={() => dismissExpired(current)}
+            title="Bring iTerm to the foreground and focus the session running this Claude"
+          >
+            open terminal
+          </button>
+        ) : (
+          <>
+            <button
+              className="px-2.5 py-1 rounded text-[11px] text-gray-400 hover:bg-gray-800/60 border border-transparent"
+              onClick={() => {
+                respond(current.requestId, current.sessionId, null)
+                focusTerminal(current)
+              }}
+              title="Let Claude Code use its default permission UI (and focus iTerm)"
+            >
+              ask
+            </button>
+            <button
+              className="px-2.5 py-1 rounded text-[11px] text-red-300 hover:bg-red-500/10 border border-red-500/40"
+              onClick={() => respond(current.requestId, current.sessionId, { permissionDecision: 'deny', permissionDecisionReason: 'denied via Agent Flow' })}
+            >
+              deny
+            </button>
+            <button
+              className="px-2.5 py-1 rounded text-[11px] bg-cyan-500 text-black hover:bg-cyan-400 font-medium"
+              onClick={() => respond(current.requestId, current.sessionId, { permissionDecision: 'allow', permissionDecisionReason: 'allowed via Agent Flow' })}
+            >
+              allow
+            </button>
+          </>
+        )}
       </div>
     </div>
   )
